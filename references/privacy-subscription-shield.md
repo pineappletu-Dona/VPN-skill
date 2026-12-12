@@ -39,3 +39,26 @@ Modeled after commercial CDN-shielded opaque subscription endpoints (`https://cd
   1. Deploy update (keeps `legacy_public_sub_enabled=1` initially).
   2. Paste the single opaque URL into Windows Clash Verge, macOS Clash Verge, and iPhone Shadowrocket; confirm all 3 refresh cleanly.
   3. Toggle OFF `兼容旧无密公开路径 /sub/*` in Web UI → verify old `/sub/*` URLs return `404` while opaque URL returns `200`.
+
+## 3. Production Host, TLS & Nginx Hardening Checklist (Real-World Audit Lessons)
+
+Always verify these 8 host/edge controls after deploying a custom privacy domain — leaving any one open can undermine the opaque URL shield:
+
+1. **Never serve subscriptions on plaintext HTTP `:80`**:
+   - Keep `:80` strictly for `location ^~ /.well-known/acme-challenge/` (Let's Encrypt renewal) and `location / { return 444; }`. Never proxy `location = /` to `/public-sub/opaque` on port 80, or a mistyped `http://` client leaks the 512-bit token and full YAML in cleartext.
+2. **Reject raw-IP / wrong-SNI HTTPS probes (`ssl_reject_handshake on`)**:
+   - Add `server { listen 443 ssl default_server; server_name _; access_log off; ssl_reject_handshake on; }` (and the same for admin `:8443` + `return 444;` on `:80`). Any Shodan/Censys/FOFA scanner hitting `https://<vps-ip>:443` or `:8443` gets `TLSV1_UNRECOGNIZED_NAME` and never sees your certificate CN or admin login page.
+3. **Disable Nginx `access_log` on opaque subscription & admin vhosts**:
+   - Default `/var/log/nginx/access.log` records the full `GET /?<512-bit-token>` query string in plaintext on disk. Set `access_log off;` on every subscription/admin `server` block and truncate existing logs.
+4. **Watch out for Nginx's `add_header` inheritance trap**:
+   - Defining `add_header Cache-Control "no-store" always;` inside a `location` block **wipes out** all parent `server`-level `add_header` directives (`X-Robots-Tag`, `Referrer-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `HSTS`). Repeat the full security header set inside every `location` that uses `add_header`, and pair with `proxy_hide_header` on upstream proxy locations to avoid duplicate headers. Also add `<meta name="robots" content="noindex, nofollow, noarchive">` and `<meta name="referrer" content="no-referrer">` in `<head>`.
+5. **Nginx per-IP rate limiting + modern `http2 on;`**:
+   - Add `/etc/nginx/conf.d/crosscloud-ratelimit.conf` with `limit_req_zone` on admin login (`5r/m`, `burst=10`) and subscription root (`30r/m`, `burst=40` — generous for CGNAT multi-device refresh, blocks scanner floods). Use `listen 443 ssl; http2 on;` (zero deprecation warnings on Nginx 1.25+).
+6. **Tighten sensitive state file permissions (`0700` / `0600`)**:
+   - Keep `/var/lib/codex-vpn` (`700`), `control.sqlite3` / `history.sqlite3` (`600`), `/etc/codex-vpn/sing-box.json` (`600`), and `/var/www/sub` (`700`/`600`, since Nginx proxies to the root-owned backend rather than reading static files as `www-data`).
+7. **Eliminate unnecessary public listeners & cap log retention**:
+   - Disable `systemd-resolved` LLMNR/mDNS (`LLMNR=no`, `MulticastDNS=no` in `/etc/systemd/resolved.conf.d/10-disable-llmnr.conf`) to close public port `5355`.
+   - Cap `systemd-journald` (`SystemMaxUse=100M`, `MaxRetentionSec=7day`) so connection/auth logs expire automatically.
+8. **UFW allowlist + Debian 12/13 `fail2ban` (`backend = systemd`)**:
+   - Debian 12/13 omits `/var/log/auth.log` by default, causing stock `fail2ban` to crash with `Have not found any log file for sshd jail`. Always install `python3-systemd` and set `backend = systemd` in `/etc/fail2ban/jail.local` (`maxretry = 5`, `findtime = 10m`, `bantime = 1h`, `bantime.increment = true`).
+   - Enable `ufw` (`default deny incoming`, `default allow outgoing`) **only after** explicitly allowing every active port (`22/tcp`, `80/tcp`, `443/tcp`, `443/udp`, `2443/tcp`, `8443/tcp`, `9443/tcp`). Always install SSH public keys without disabling password login unless explicitly confirmed by the operator.
